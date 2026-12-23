@@ -59,6 +59,17 @@ internal static partial class Program
             Require(WindowsGpuUsage.Aggregate(Array.Empty<(string, double)>()).Count == 0, "Missing counters must not fabricate 0%");
             return new { primary = loads[0xFEDCBA9800000007], otherAdapter = loads[0xFEDCBA9800000008] };
         });
+        Check("CPU: main temperature is chosen by name, never the Tctl offset", () =>
+        {
+            // Ryzen 2700X: a biblioteca lista o Tctl (com +10 °C) antes do Tdie real.
+            float? ryzen = SensorMonitor.MainCpuTemperature(new[] { ("Core (Tctl)", 72f), ("Core (Tdie)", 62f), ("CCD1 (Tdie)", 61f) });
+            float? zen3 = SensorMonitor.MainCpuTemperature(new[] { ("CCD1 (Tdie)", 58f), ("CCDs Max (Tdie)", 58f), ("Core (Tctl/Tdie)", 65f) });
+            float? intel = SensorMonitor.MainCpuTemperature(new[] { ("Core Max", 80f), ("Core #1", 70f), ("CPU Package", 78f) });
+            float? cores = SensorMonitor.MainCpuTemperature(new[] { ("Core #1", 50f), ("Core #2", 55f) });
+            Require(ryzen == 62 && zen3 == 65 && intel == 78 && cores == 55, $"Tdie {ryzen}, Tctl/Tdie {zen3}, Package {intel}, max {cores}");
+            Require(SensorMonitor.MainCpuTemperature(Array.Empty<(string, float)>()) == null, "No sensor must stay unavailable");
+            return new { ryzen, zen3, intel, cores };
+        });
     }
 
     private static void OverlayTelemetry()

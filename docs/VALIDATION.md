@@ -14,6 +14,14 @@ A revisão da 1.0 mexeu no código sem mudar telas aprovadas: regras de temperat
 
 Continua fora do alcance automático o que está na tabela de [falhas cobertas e limites](#falhas-cobertas-e-limites): FPS em jogos, cargas longas, instalações reais, notebook e acessibilidade de ponta a ponta. As seções abaixo são o histórico de validações, cada uma com a data em que foi feita; números de testes e de páginas nelas valem para aquela data.
 
+## FPS do OverlayBi e proteções do teste de carga — 2026-12-23
+
+- Relato: no Rainbow Six Siege (DirectX 12), o OverlayBi mostrava 240 a 250 FPS com o contador do jogo em 120 a 130, em vários PCs. Causa no código: o coletor ETW recebia os eventos sem campos (só `AllEvents`, sem parser), então não separava as swapchains, e contava o Present de teste, que o PresentMon descarta. Qual dos dois o jogo faz não foi medido no PC do relato; a correção cobre os dois.
+- Regressões: eventos sintéticos de Present de teste, falha `DXGI_ERROR_WAS_STILL_DRAWING`, `DXGI_STATUS_OCCLUDED` e fim perdido; leitura do layout bruto; e uma captura ETW real com duas swapchains D3D11 (WARP) em janelas ocultas e um Present de teste por frame, que precisa medir o ritmo da swapchain principal (roda no CI, que é administrador; sem administrador fica como SKIP).
+- Ainda falta a comparação no jogo: abrir o Rainbow Six Siege com o contador dele ligado e conferir o OverlayBi e o resumo `frames.summary` no log.
+- Temperatura da CPU escolhida por nome (Package, Tdie, Tctl/Tdie, Tctl): nos Ryzen com deslocamento, a primeira da lista era o Tctl, até 20 °C acima do real.
+- Teste de carga: para se o sensor de temperatura que respondia no início some por 5 s (ou fica em pausa pela troca de dispositivos) e se o tique dos sensores para por 10 s.
+
 ## Alternativa M-Lab e tela de Rede — 2026-10-28
 
 - Alternativa M-Lab: regressões verificam a proteção da API do motor, escolha de servidores HTTPS seguros, resposta sem capacidade, contagem de upload confirmada e a troca automática após uma falha. Um servidor WebSocket local exercita transferências NDT7 e respostas de upload com AppInfo ou somente TCPInfo. Em 28/10/2026, um teste real de upload com limite de 100 MB confirmou aproximadamente 453 Mbps pelo contador TCP, que inclui sobrecarga de protocolo. Uma medição isolada não valida a precisão em 1 Gbps nem garante resultados futuros. Nesta versão pessoal a tela usa a autorização prévia do proprietário; a distribuição requer o consentimento informado dos demais usuários.

@@ -1,5 +1,13 @@
 # Mudanças
 
+## 1.0.1 — em preparação
+
+### Correções
+
+- **OverlayBi e Gargalo:** o FPS segue as regras do PresentMon. Em jogos com uma segunda swapchain ou com o Present de teste a cada frame, como o Rainbow Six Siege, o overlay mostrava quase o dobro do FPS real. O frametime e o 1% low ficam estáveis pelo mesmo motivo.
+- **Temperatura do processador:** nos Ryzen 1000 e 2000 X, a leitura principal é o Tdie, não mais o Tctl, que tem até 20 °C a mais só para o controle das ventoinhas.
+- **Teste de carga:** para sozinho se o sensor de temperatura deixar de responder durante o teste ou se as leituras pararem de chegar, em vez de seguir sem o corte por temperatura.
+
 ## 1.0.0 — 2026-11-23
 
 A primeira versão do CoreBi: monitoramento, diagnóstico e testes de hardware para Windows num app só, sem conta e sem servidor próprio. São 14 páginas em quatro grupos, com tema claro e escuro, e tudo roda no seu PC.
