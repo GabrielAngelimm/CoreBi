@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using CoreBi.Engine.Infrastructure;
 using Microsoft.Diagnostics.Tracing;
 using Microsoft.Diagnostics.Tracing.Session;
@@ -8,9 +9,15 @@ namespace CoreBi.Engine.Games;
 public sealed record FrameStats(int ProcessId, string ProcessName, double Fps, double FrameTimeMs, double Low1Fps,
                                 IReadOnlyList<double> RecentFrameTimes);
 
+/// <summary>Contadores de uma captura, para o log e os testes: o que entrou na conta e o que foi descartado.</summary>
+public sealed record FrameCounters(int Counted, int TestSkipped, int FailedSkipped, int MissingStop, int RawDecoded, int Streams);
+
 /// <summary>
 /// Mede o FPS de qualquer processo sem injetar código, escutando via ETW os eventos Present de DXGI (DirectX 10/11/12)
 /// e Direct3D 9. Jogos Vulkan/OpenGL aparecem quando apresentam via DXGI.
+/// Segue as regras do PresentMon (Intel): cada Present é medido pelo início da chamada, só conta depois do fim dela
+/// e com sucesso, ignora o Present de teste (DXGI_PRESENT_TEST, que não mostra frame) e separa as swapchains, medindo só
+/// a mais ativa do processo. Sem isso, um jogo com duas swapchains ou um Present de teste por frame aparece com o dobro.
 /// </summary>
 public sealed class FrameMonitor : IDisposable
 {
@@ -18,8 +25,13 @@ public sealed class FrameMonitor : IDisposable
     private readonly string _sessionName = $"{SessionPrefix}{Environment.ProcessId}-{Guid.NewGuid():N}";
     private static readonly Guid DxgiProvider = new("CA11C036-0102-4A2D-A6AD-F03CFED5D3C9");
     private static readonly Guid D3D9Provider = new("783ACA0A-790E-4D7F-8451-AA850511C6B9");
-    private const int DxgiPresentStart = 42, D3D9PresentStart = 1;
+    // IDs e palavras-chave do manifesto, os mesmos que o PresentMon liga (PresentData/ETW/Microsoft_Windows_DXGI.h e _D3D9.h).
+    private const int DxgiPresentStart = 42, DxgiPresentStop = 43, DxgiMpoStart = 55, DxgiMpoStop = 56;
+    private const int D3D9PresentStart = 1, D3D9PresentStop = 2;
+    private const ulong PresentKeywords = 0x8000000000000002;
+    internal const uint DxgiPresentTest = 0x1;
     private const double HistoryMs = 10_000;
+    private const double LogEverySeconds = 60;
 
     private TraceEventSession? _session;
     private readonly object _sessionLock = new();
@@ -33,7 +45,19 @@ public sealed class FrameMonitor : IDisposable
         public double Last { get; set; } = double.NegativeInfinity;
     }
 
+    /// <summary>Present iniciado e ainda sem o evento de fim, por thread e runtime (o fim vem na mesma thread).</summary>
+    private readonly record struct PendingPresent(int Pid, ulong SwapChain, double Start);
+
+    private sealed class ProcessCounters
+    {
+        public int Counted, TestSkipped, FailedSkipped, MissingStop, RawDecoded;
+        public long LoggedAt = Stopwatch.GetTimestamp();
+        public bool Logged;
+    }
+
     private readonly Dictionary<int, Dictionary<ulong, PresentStream>> _presents = new();
+    private readonly Dictionary<(int Thread, bool Dxgi), PendingPresent> _pending = new();
+    private readonly Dictionary<int, ProcessCounters> _counters = new();
     private readonly Dictionary<int, long> _lastSeen = new();
     private readonly Dictionary<int, (string Name, long CheckedAt)> _nameCache = new();
     private long _lastCleanup;
@@ -52,9 +76,13 @@ public sealed class FrameMonitor : IDisposable
                 StopOrphanSessions();
                 var session = new TraceEventSession(_sessionName, TraceEventSessionOptions.Create) { StopOnDispose = true };
                 _session = session;
-                _session.EnableProvider(DxgiProvider, TraceEventLevel.Informational, ulong.MaxValue, null);
-                _session.EnableProvider(D3D9Provider, TraceEventLevel.Informational, ulong.MaxValue, null);
-                _session.Source.AllEvents += OnEvent;
+                _session.EnableProvider(DxgiProvider, TraceEventLevel.Informational, PresentKeywords, null);
+                _session.EnableProvider(D3D9Provider, TraceEventLevel.Informational, PresentKeywords, null);
+                // O parser dinâmico decodifica os campos pelo manifesto do Windows (TDH). Só AllEvents, sem parser, entrega
+                // o evento sem campos: a swapchain e as flags ficavam desconhecidas e tudo do processo era somado.
+                // O que o parser não decodificar chega por UnhandledEvents e é lido pelo layout do manifesto.
+                _session.Source.Dynamic.All += OnEvent;
+                _session.Source.UnhandledEvents += OnEvent;
                 _thread = new Thread(() =>
                 {
                     try { session.Source.Process(); }
@@ -101,23 +129,128 @@ public sealed class FrameMonitor : IDisposable
     {
         if (_session == null) return;
         int id = (int)e.ID;
-        bool present = (e.ProviderGuid == DxgiProvider && id == DxgiPresentStart) ||
-                       (e.ProviderGuid == D3D9Provider && id == D3D9PresentStart);
-        if (!present) return;
+        bool dxgi = e.ProviderGuid == DxgiProvider;
+        if (!dxgi && e.ProviderGuid != D3D9Provider) return;
+        bool start = dxgi ? id is DxgiPresentStart or DxgiMpoStart : id == D3D9PresentStart;
+        bool stop = dxgi ? id is DxgiPresentStop or DxgiMpoStop : id == D3D9PresentStop;
+        if (!start && !stop) return;
 
-        ulong stream = 0;
-        foreach (string name in e.PayloadNames)
+        bool raw = e.PayloadNames.Length == 0;
+        if (start)
         {
-            if (!name.Contains("SwapChain", StringComparison.OrdinalIgnoreCase)) continue;
-            try
+            ulong swapChain;
+            uint flags;
+            if (raw)
             {
-                object value = e.PayloadByName(name);
-                stream = value is IntPtr pointer ? unchecked((ulong)pointer.ToInt64()) : Convert.ToUInt64(value);
+                // Layout do manifesto: ponteiro da swapchain e, em seguida, Flags (uint32). O MPO não tem esse layout conferido.
+                ReadStartPayload(e.DataStart, e.EventDataLength, e.PointerSize, out swapChain, out flags);
+                if (dxgi && id == DxgiMpoStart) flags = 0;
             }
-            catch { stream = 0; }
-            break;
+            else
+            {
+                swapChain = Bits(Field(e, dxgi ? "pIDXGISwapChain" : "pSwapchain"));
+                flags = (uint)Bits(Field(e, "Flags"));
+            }
+            OnPresentStart(e.ProcessID, e.ThreadID, dxgi, swapChain, dxgi ? flags : 0, e.TimeStampRelativeMSec, raw);
         }
-        RecordPresent(e.ProcessID, stream, e.TimeStampRelativeMSec);
+        else
+        {
+            uint? result = raw
+                ? e.EventDataLength >= 4 ? unchecked((uint)Marshal.ReadInt32(e.DataStart)) : null
+                : Field(e, "Result") is { } value ? (uint)Bits(value) : null;
+            OnPresentStop(e.ThreadID, dxgi, result);
+        }
+    }
+
+    private static object? Field(TraceEvent e, string name)
+    {
+        try { return e.PayloadByName(name); }
+        catch (Exception) { return null; }
+    }
+
+    /// <summary>Valor inteiro do campo como bits, sem estourar em HRESULT negativo nem em ponteiro de 64 bits.</summary>
+    internal static ulong Bits(object? value) => value switch
+    {
+        IntPtr p => unchecked((ulong)p.ToInt64()),
+        UIntPtr p => p.ToUInt64(),
+        ulong u => u,
+        long l => unchecked((ulong)l),
+        uint u => u,
+        int i => unchecked((uint)i),
+        ushort u => u,
+        short s => unchecked((ushort)s),
+        byte b => b,
+        _ => 0,
+    };
+
+    internal static void ReadStartPayload(IntPtr data, int length, int pointerSize, out ulong swapChain, out uint flags)
+    {
+        swapChain = 0;
+        flags = 0;
+        if (data == IntPtr.Zero || pointerSize is not (4 or 8) || length < pointerSize) return;
+        swapChain = pointerSize == 8 ? unchecked((ulong)Marshal.ReadInt64(data)) : unchecked((uint)Marshal.ReadInt32(data));
+        if (length >= pointerSize + 4) flags = unchecked((uint)Marshal.ReadInt32(data, pointerSize));
+    }
+
+    /// <summary>
+    /// Início de um Present. O de teste é descartado já aqui. Se a thread ainda tinha um Present sem fim (evento perdido),
+    /// ele conta como apresentado, para que uma perda de eventos não zere o FPS.
+    /// </summary>
+    internal void OnPresentStart(int pid, int thread, bool dxgi, ulong swapChain, uint flags, double t, bool raw = false)
+    {
+        PendingPresent? orphan = null;
+        lock (_lock)
+        {
+            var counters = Counters(pid);
+            if (raw) counters.RawDecoded++;
+            var key = (thread, dxgi);
+            if (_pending.Remove(key, out var previous))
+            {
+                orphan = previous;
+                Counters(previous.Pid).MissingStop++;
+            }
+            if ((flags & DxgiPresentTest) != 0) counters.TestSkipped++;
+            else _pending[key] = new PendingPresent(pid, swapChain, t);
+        }
+        if (orphan is { } lost) Count(lost);
+    }
+
+    /// <summary>Fim do Present: conta o frame se a chamada não falhou (HRESULT sem o bit de erro). Sem resultado legível, conta.</summary>
+    internal void OnPresentStop(int thread, bool dxgi, uint? result)
+    {
+        PendingPresent present;
+        lock (_lock)
+        {
+            if (!_pending.Remove((thread, dxgi), out present)) return;
+            if (result is uint hr && (hr & 0x80000000) != 0)
+            {
+                Counters(present.Pid).FailedSkipped++;
+                return;
+            }
+        }
+        Count(present);
+    }
+
+    private void Count(PendingPresent present)
+    {
+        lock (_lock) Counters(present.Pid).Counted++;
+        RecordPresent(present.Pid, present.SwapChain, present.Start);
+    }
+
+    private ProcessCounters Counters(int pid)
+    {
+        if (!_counters.TryGetValue(pid, out var counters)) _counters[pid] = counters = new ProcessCounters();
+        return counters;
+    }
+
+    internal FrameCounters? GetCounters(int pid)
+    {
+        lock (_lock)
+        {
+            if (!_counters.TryGetValue(pid, out var c)) return null;
+            int streams = _presents.TryGetValue(pid, out var s) ? s.Count : 0;
+            return new FrameCounters(c.Counted, c.TestSkipped, c.FailedSkipped, c.MissingStop, c.RawDecoded, streams);
+        }
     }
 
     internal void RecordPresent(int pid, ulong stream, double t)
@@ -142,7 +275,10 @@ public sealed class FrameMonitor : IDisposable
                     _lastSeen.Remove(old);
                     _presents.Remove(old);
                     _nameCache.Remove(old);
+                    _counters.Remove(old);
                 }
+                // Um Present sem fim há mais de 2 s não vai mais terminar (thread encerrada ou evento perdido).
+                foreach (var stale in _pending.Where(x => x.Value.Start < t - 2000).Select(x => x.Key).ToArray()) _pending.Remove(stale);
                 _lastCleanup = Stopwatch.GetTimestamp();
             }
         }
@@ -174,7 +310,30 @@ public sealed class FrameMonitor : IDisposable
 
         double low1 = FrameTimeStats.Low1Fps(frameTimes);
         var recent = frameTimes.Skip(Math.Max(0, frameTimes.Count - 120)).ToList();
-        return new FrameStats(pid, ResolveProcessName(pid), fps, fps > 0 ? 1000 / fps : 0, low1, recent);
+        string name = ResolveProcessName(pid);
+        LogSummary(pid, name, fps);
+        return new FrameStats(pid, name, fps, fps > 0 ? 1000 / fps : 0, low1, recent);
+    }
+
+    /// <summary>
+    /// Resumo no log local, 10 s depois dos primeiros frames de um jogo e a cada minuto: quantas swapchains ele usa e
+    /// quantos Present ficaram fora da conta. É o que permite conferir, depois de jogar, por que o FPS saiu como saiu.
+    /// </summary>
+    private void LogSummary(int pid, string name, double fps)
+    {
+        string? line = null;
+        lock (_lock)
+        {
+            if (!_counters.TryGetValue(pid, out var c)) return;
+            double elapsed = Stopwatch.GetElapsedTime(c.LoggedAt).TotalSeconds;
+            if (elapsed < (c.Logged ? LogEverySeconds : 10)) return;
+            int streams = _presents.TryGetValue(pid, out var s) ? s.Count : 0;
+            line = FormattableString.Invariant(
+                $"{name} (PID {pid}): {fps:0} FPS, {streams} swapchain(s), contados {c.Counted}, teste ignorados {c.TestSkipped}, falhas {c.FailedSkipped}, sem fim {c.MissingStop}, sem campos {c.RawDecoded}");
+            c.Logged = true;
+            c.LoggedAt = Stopwatch.GetTimestamp();
+        }
+        DiagnosticLog.Note("frames.summary", line);
     }
 
     public FrameStats? GetForegroundStats() =>
@@ -213,7 +372,7 @@ public sealed class FrameMonitor : IDisposable
             if (thread != null && thread != Thread.CurrentThread && !thread.Join(3000))
                 Error = "O coletor ETW ainda está encerrando.";
             if (thread?.IsAlive != true) _thread = null;
-            lock (_lock) { _presents.Clear(); _lastSeen.Clear(); _nameCache.Clear(); }
+            lock (_lock) { _presents.Clear(); _lastSeen.Clear(); _nameCache.Clear(); _pending.Clear(); _counters.Clear(); }
         }
     }
 

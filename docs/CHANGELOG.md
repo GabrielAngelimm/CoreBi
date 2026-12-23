@@ -1,5 +1,23 @@
 # Mudanças
 
+## 1.0.1 — 2026-12-23
+
+Correção do FPS do OverlayBi, que em alguns jogos aparecia com quase o dobro do valor real, e duas proteções a mais nos sensores e no teste de carga. Para atualizar, rode o instalador novo por cima: configurações e históricos continuam.
+
+### OverlayBi e Gargalo
+
+- **FPS certo em jogos com mais de uma swapchain ou com o Present de teste a cada frame.** No Rainbow Six Siege, por exemplo, o overlay mostrava 240 a 250 FPS com o contador do jogo em 120 a 130. A contagem agora segue as regras do PresentMon (Intel): separa as swapchains e mede só a principal, ignora o Present de teste, que não mostra frame, e não conta as chamadas que falharam.
+- Frametime e 1% low ficam estáveis pelo mesmo motivo: os intervalos falsos de quase 0 ms saíram da conta.
+- O log local (`Logs\corebi.log`, na pasta de dados do CoreBi) registra por jogo quantas swapchains ele usa e quantos Present ficaram fora da conta, para conferir depois de jogar. Os detalhes estão em [OVERLAY.md](https://github.com/GabrielAngelimm/CoreBi/blob/main/docs/OVERLAY.md#como-o-fps-é-medido).
+
+### Sensores
+
+- **Temperatura do processador nos Ryzen 1000 e 2000 X:** a leitura principal passa a ser o Tdie. Antes vinha o Tctl, que marca 10 a 20 °C a mais só para o controle das ventoinhas.
+
+### Teste de carga
+
+- O teste para sozinho se o sensor de temperatura que respondia no início deixar de responder por 5 s, ou se as leituras dos sensores pararem de chegar por 10 s. Antes a carga seguia sem o corte por temperatura nesses casos.
+
 ## 1.0.0 — 2026-11-23
 
 A primeira versão do CoreBi: monitoramento, diagnóstico e testes de hardware para Windows num app só, sem conta e sem servidor próprio. São 14 páginas em quatro grupos, com tema claro e escuro, e tudo roda no seu PC.

@@ -10,6 +10,19 @@ O Xbox Game Bar hospeda widgets UWP XAML em seu espaço de overlay. Adotá-lo ex
 
 Referências: [MSI: OSD e instalação do RTSS](https://us.msi.com/support/technical_details/VGA_MSI_Utility_AfterBurner), [Microsoft: fullscreen, DWM e overlays](https://devblogs.microsoft.com/directx/demystifying-full-screen-optimizations/), [Microsoft: arquitetura dos widgets Game Bar](https://learn.microsoft.com/en-us/xbox/game-bar/overview). O contrato binário foi conferido em `SDK/Include/RTSSSharedMemory.h` e nos exemplos `SharedMemory`/`OverlayEditor` da instalação do RTSS. Nenhum código ou binário desses exemplos é redistribuído pelo CoreBi.
 
+## Como o FPS é medido
+
+O FPS vem do ETW, sem injetar nada no jogo: o CoreBi escuta os eventos `Present` dos provedores Microsoft-Windows-DXGI (DirectX 10/11/12) e Microsoft-Windows-D3D9, os mesmos que o [PresentMon](https://github.com/GameTechDev/PresentMon) usa, e segue as regras dele:
+
+- Os campos de cada evento (swapchain, flags e resultado) são lidos pelo manifesto do Windows. Sem eles, até a 1.0.0, todas as swapchains do processo eram somadas.
+- O Present com `DXGI_PRESENT_TEST` é ignorado: o jogo o usa só para saber se a janela está visível, e ele não mostra frame nenhum.
+- Cada Present é medido pelo início da chamada e só conta quando ela termina sem erro. Um `DXGI_ERROR_WAS_STILL_DRAWING`, que o jogo repete logo depois, não vira frame.
+- Com mais de uma swapchain, vale a mais ativa no último segundo; as outras não entram na conta.
+
+Um jogo com uma segunda swapchain ou um Present de teste por frame aparecia com quase o dobro do FPS real, como no Rainbow Six Siege (relato de dezembro de 2026). O log local (`Logs\corebi.log`) registra, 10 s depois de o jogo começar e a cada minuto, quantas swapchains ele usa e quantos Present ficaram fora da conta, para conferir depois de jogar.
+
+Os frames gerados pelo driver (AFMF, Smooth Motion) são criados abaixo do runtime do DirectX, depois do Present do jogo, e não entram na conta.
+
 ## Usar
 
 1. Instale o RTSS pelo [site oficial Guru3D](https://www.guru3d.com/download/rtss-rivatuner-statistics-server-download/) ou pelo pacote oficial do Afterburner. Use RTSS 7.3.7 ou posterior: as tags de fonte própria e preenchimento arredondado são recursos dessa versão. O aplicativo Afterburner não precisa permanecer aberto.

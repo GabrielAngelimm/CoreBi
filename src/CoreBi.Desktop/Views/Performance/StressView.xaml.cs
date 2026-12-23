@@ -5,6 +5,7 @@ using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using CoreBi.Desktop.Services;
 using CoreBi.Engine.Monitoring.Memory;
 using CoreBi.Engine.Monitoring.Sensors;
@@ -43,6 +44,14 @@ public partial class StressView : UserControl, IDisposable
     private bool _runCpu, _runRam, _runGpu;
     // Prévia das capturas de tela: um teste de exemplo que o Tick não sobrescreve (nada é salvo)
     private bool _demo;
+    // Proteção do corte por temperatura: um sensor que respondia no início e some, ou o tique dos sensores que para
+    // (leitura travada no driver), deixariam a carga rodando sem limite. Os dois param o teste.
+    private const int SensorLossTicks = 5;
+    private const long TickStallMs = 10_000;
+    private bool _cpuTempGuarded, _gpuTempGuarded;
+    private int _cpuTempMissing, _gpuTempMissing;
+    private long _lastTickAt;
+    private DispatcherTimer? _watchdog;
 
     public StressView()
     {
@@ -256,6 +265,9 @@ public partial class StressView : UserControl, IDisposable
         _gpuMaxTemp = 0;
         _tempHistory.Clear();
         _gpuTempHistory.Clear();
+        _cpuTempGuarded = (cpu || ram) && _context.Sensors.CpuTemperature != null;
+        _gpuTempGuarded = gpu && _context.PrimaryGpuTemp() != null;
+        _cpuTempMissing = _gpuTempMissing = 0;
 
         _stressLease = _context.Workloads.TryBegin(WorkloadOperations.Stress);
         if (_stressLease == null) { StressHint.Text = "Termine o outro teste antes."; return; }
@@ -287,6 +299,7 @@ public partial class StressView : UserControl, IDisposable
             SetStressControls(running: true);
             UpdateColumnStates();
             SetStatus("Rodando", aborted: false);
+            StartWatchdog();
             StDetail.Text = minutes > 0 ? $"Termina às {_stressStart + _stressDuration:HH:mm}" : "";
         }
         catch (Exception ex)
@@ -338,6 +351,7 @@ public partial class StressView : UserControl, IDisposable
         }
         if (_stress.Running) { _pendingStop = (reason, status, aborted); SetStatus("Parando…", false); return; }
         _pendingStop = null;
+        _watchdog?.Stop();
         _stressLease?.Dispose();
         _stressLease = null;
 
@@ -443,9 +457,29 @@ public partial class StressView : UserControl, IDisposable
         StStatus.SetResourceReference(TextBlock.ForegroundProperty, aborted ? "Danger" : "Fg");
     }
 
+    /// <summary>
+    /// Confere a cada 2 s, fora do tique, se o tique dos sensores continua chegando. Sem ele não há leitura de temperatura
+    /// nem corte, então o teste para. O relógio só existe enquanto um teste roda.
+    /// </summary>
+    private void StartWatchdog()
+    {
+        _lastTickAt = Environment.TickCount64;
+        _watchdog ??= new DispatcherTimer(TimeSpan.FromSeconds(2), DispatcherPriority.Normal, (_, _) => Watchdog(), Dispatcher);
+        _watchdog.Start();
+    }
+
+    private void Watchdog()
+    {
+        if (!IsRunning) { _watchdog?.Stop(); return; }
+        if (_pendingStop is { } pending) { StopStress(pending.Reason, pending.Status, pending.Aborted); return; }
+        if (Environment.TickCount64 - _lastTickAt > TickStallMs)
+            StopStress("As leituras dos sensores pararam de chegar, e sem elas não há corte por temperatura", aborted: true);
+    }
+
     internal void Tick()
     {
         if (_context == null || _demo) return;
+        _lastTickAt = Environment.TickCount64;
         if (_context.SensorsRead && Skeleton.GetActive(StressConfigCard)) Skeleton.SetActive(StressConfigCard, false);
         if (_pendingStop is { } pending) { StopStress(pending.Reason, pending.Status, pending.Aborted); return; }
         if (_stress.Running && _stress.Error != null) { StopStress("Falha no teste: " + _stress.Error, aborted: true); return; }
@@ -506,10 +540,19 @@ public partial class StressView : UserControl, IDisposable
                 StRamSize.Text = $"{_stress.MemoryAllocatedBytes / 1e9:0.0} GB";
             }
 
+            // Sensores em pausa (o Windows trocando dispositivos) deixam a última leitura parada na tela: conta como sem leitura.
+            bool stale = _context.Sensors.IsPaused;
+            _cpuTempMissing = _cpuTempGuarded && _stress.Running && (temp == null || stale) ? _cpuTempMissing + 1 : 0;
+            _gpuTempMissing = _gpuTempGuarded && _gpuBurnOn && (gTemp == null || stale) ? _gpuTempMissing + 1 : 0;
+
             if (_stress.Running && temp >= _tempLimit)
                 StopStress($"O processador chegou a {temp:0.#} °C, no limite de {_tempLimit:0} °C", aborted: true);
             else if (_gpuBurnOn && gTemp >= _gpuTempLimit)
                 StopStress($"A placa de vídeo chegou a {gTemp:0.#} °C, no limite de {_gpuTempLimit:0} °C", aborted: true);
+            else if (_cpuTempMissing >= SensorLossTicks)
+                StopStress("O sensor de temperatura do processador parou de responder", aborted: true);
+            else if (_gpuTempMissing >= SensorLossTicks)
+                StopStress("O sensor de temperatura da placa de vídeo parou de responder", aborted: true);
             else if (_stress.MemoryErrors > 0)
                 StopStress(_stress.MemoryErrors == 1 ? "1 erro de memória encontrado" : $"{_stress.MemoryErrors:N0} erros de memória encontrados", aborted: true);
             else if (_gpuBurnOn && !_burn.Running)
@@ -844,6 +887,7 @@ public partial class StressView : UserControl, IDisposable
 
     public void Dispose()
     {
+        _watchdog?.Stop();
         _stress.Stop();
         _burn.Stop();
         _stressLease?.Dispose();

@@ -271,7 +271,11 @@ public sealed partial class SensorMonitor : IDisposable
         }
     }
 
-    /// <summary>Temperatura principal da CPU: Package (Intel) / Tctl-Tdie (AMD), senão a maior entre os núcleos.</summary>
+    /// <summary>
+    /// Temperatura principal da CPU, por nome e nesta ordem: Package (Intel), Tdie, Tctl/Tdie e Tctl (AMD); senão a maior.
+    /// Nos Ryzen com deslocamento (1000/2000 X) a biblioteca mostra Tctl e Tdie separados, e o Tctl vem primeiro na lista
+    /// com 10 a 20 °C a mais, só para o controle das ventoinhas: escolher pelo nome evita mostrar esse valor.
+    /// </summary>
     public float? CpuTemperature
     {
         get
@@ -281,10 +285,20 @@ public sealed partial class SensorMonitor : IDisposable
                 var temps = Rows.Where(r => r.HardwareType == HardwareType.Cpu
                                          && r.Type == SensorType.Temperature
                                          && r.RawValue is > 0).ToList();
-                var main = temps.FirstOrDefault(r => r.Name.Contains("Package") || r.Name.Contains("Tctl") || r.Name.Contains("Tdie"));
-                return main?.RawValue ?? temps.Max(r => r.RawValue);
+                return MainCpuTemperature(temps.Select(r => (r.Name, r.RawValue!.Value)));
             }
         }
+    }
+
+    private static readonly string[] CpuTemperatureNames = { "CPU Package", "Core (Tdie)", "Core (Tctl/Tdie)", "Core (Tctl)" };
+
+    internal static float? MainCpuTemperature(IEnumerable<(string Name, float Value)> temps)
+    {
+        var list = temps.ToList();
+        foreach (string name in CpuTemperatureNames)
+            if (list.FirstOrDefault(t => t.Name == name) is { Name: not null } exact) return exact.Value;
+        if (list.FirstOrDefault(t => t.Name.Contains("Package", StringComparison.Ordinal)) is { Name: not null } package) return package.Value;
+        return list.Count > 0 ? list.Max(t => t.Value) : null;
     }
 
     public float? CpuLoad

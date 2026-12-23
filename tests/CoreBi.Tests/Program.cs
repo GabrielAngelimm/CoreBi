@@ -74,7 +74,7 @@ internal static partial class Program
         else if (args.Contains("--hardware")) Hardware();
         else if (args.Contains("--startup")) Startup();
         else if (args.Contains("--integrations")) Integrations();
-        else { Logic(); RegressionTests(); RuleTests(); TelemetryTests(); RtssTests(); Hardening(); NetworkTests(); MlabTests(); Ui(); }
+        else { Logic(); FrameTests(); RegressionTests(); RuleTests(); TelemetryTests(); RtssTests(); Hardening(); NetworkTests(); MlabTests(); Ui(); }
         string reportName = args.Contains("--overlay-telemetry") ? "overlay-telemetry.json"
             : args.Contains("--bench") ? "bench.json"
             : args.Contains("--hardware") ? "hardware.json"
